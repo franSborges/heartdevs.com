@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace He4rt\Gamification\Character\Enums;
+namespace He4rt\Activity\Voice\Enums;
 
 enum VoiceStatesEnum: string
 {

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace He4rt\Gamification\Character\Actions;
 
-use He4rt\Gamification\Character\Enums\VoiceStatesEnum;
+use He4rt\Activity\Voice\Enums\VoiceStatesEnum;
 use He4rt\Gamification\Character\Models\Character;
 
 class IncrementExperience
