@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace He4rt\IntegrationDiscord\ETL\DTOs;
 
+use He4rt\Activity\Message\Contracts\MessageActivityAdapter;
 use Illuminate\Support\Facades\Date;
 
 final readonly class DiscordMessageDTO
@@ -58,15 +59,16 @@ final readonly class DiscordMessageDTO
      * @param  array<string, mixed>  $extra
      * @return array<string, mixed>
      */
-    public function toDatabase(array $extra = []): array
+    public function toDatabase(self $dto, MessageActivityAdapter $adapter, ?string $replyTargetId): array
     {
         return [
-            'provider_message_id' => $this->discordMessageId,
             'channel_id' => $this->channelId,
             'content' => $this->content,
             'sent_at' => Date::parse($this->sentAt),
             'metadata' => $this->projectMetadata($this->metadata),
-            ...$extra,
+            'obtained_experience' => 0,
+            'reply_to_message_id' => $replyTargetId,
+            ...$this->extractProviderSignals($dto, $adapter),
         ];
     }
 
@@ -81,5 +83,30 @@ final readonly class DiscordMessageDTO
         }
 
         return $raw === [] ? null : $raw;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function extractProviderSignals(self $dto, ?MessageActivityAdapter $adapter): array
+    {
+        if (!$adapter instanceof MessageActivityAdapter) {
+            return [];
+        }
+
+        $raw = $dto->metadata;
+        $reply = $adapter->extractReply($raw);
+        $editedAt = $adapter->editedAt($raw);
+
+        return [
+            'kind' => $adapter->messageKind($raw),
+            'raw_message_type' => $adapter->rawMessageType($raw),
+            'source_kind' => $adapter->sourceKind($raw),
+            'is_pinned' => $adapter->isPinned($raw),
+            'mentions_everyone' => $adapter->mentionsEveryone($raw),
+            'mention_role_count' => $adapter->mentionRoleCount($raw),
+            'edited_at' => $editedAt !== null ? Date::parse($editedAt) : null,
+            'reply_to_provider_message_id' => $reply?->replyToProviderMessageId,
+        ];
     }
 }

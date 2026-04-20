@@ -4,48 +4,32 @@ declare(strict_types=1);
 
 namespace He4rt\IntegrationDiscord\ETL\Console;
 
-use He4rt\Activity\Voice\Models\Voice;
 use He4rt\Identity\Tenant\Models\Tenant;
-use He4rt\IntegrationDiscord\ETL\Actions\ImportDiscordMessageAction;
-use He4rt\IntegrationDiscord\ETL\Actions\ImportDiscordModerationEventAction;
-use He4rt\IntegrationDiscord\ETL\Actions\ImportDiscordReactionsAction;
-use He4rt\IntegrationDiscord\ETL\Actions\ImportDiscordVoiceLogAction;
-use He4rt\IntegrationDiscord\ETL\DTOs\DiscordMessageDTO;
-use He4rt\IntegrationDiscord\ETL\DTOs\DiscordMessageReactionDTO;
-use He4rt\IntegrationDiscord\ETL\DTOs\DiscordModerationEventDTO;
-use He4rt\IntegrationDiscord\ETL\DTOs\DiscordVoiceLogDTO;
+use He4rt\IntegrationDiscord\ETL\Jobs\ProcessDiscordChunkJob;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
-use Throwable;
 
 use function Laravel\Prompts\error;
 use function Laravel\Prompts\info;
-use function Laravel\Prompts\progress;
-use function Laravel\Prompts\table;
 
 class ImportDiscordMessagesCommand extends Command
 {
     protected $signature = 'discord:import-messages
                             {path : Caminho da pasta discord-dump}
-                            {--limit= : Para apos importar N mensagens (total)}
                             {--channels= : Lista de nomes (ou substrings) de canais separados por virgula}
-                            {--chunks= : Maximo de chunks por canal}';
+                            {--chunks= : Maximo de chunks por canal}
+                            {--sync : Processa inline sem enfileirar (debug)}';
 
-    protected $description = 'Importa mensagens Discord de um dump completo (messages, reactions, voice, moderation)';
+    protected $description = 'Enfileira jobs (1 por chunk) para importar mensagens Discord de um dump completo';
 
-    public function handle(
-        ImportDiscordMessageAction $messageAction,
-        ImportDiscordReactionsAction $reactionsAction,
-        ImportDiscordVoiceLogAction $voiceAction,
-        ImportDiscordModerationEventAction $moderationAction,
-    ): int {
+    public function handle(): int
+    {
         $tenant = Tenant::query()->where('slug', 'he4rt')->first();
 
         if (!$tenant) {
-            error('Tenant "he4rt" nao encontrado.');
-
-            return self::FAILURE;
+            $tenant = Tenant::factory()->create([
+                'slug' => 'he4rt',
+                'name' => 'He4rt Developers',
+            ]);
         }
 
         $basePath = $this->argument('path');
@@ -59,8 +43,10 @@ class ImportDiscordMessagesCommand extends Command
         $channelMap = $this->loadChannelMap($basePath);
         $tenantId = $tenant->getKey();
 
-        $channelDirs = $this->getChannelDirectories($basePath);
-        $channelDirs = $this->filterChannels($channelDirs, $this->option('channels'));
+        $channelDirs = $this->filterChannels(
+            $this->getChannelDirectories($basePath),
+            $this->option('channels'),
+        );
 
         if ($channelDirs === []) {
             error('Nenhum diretorio de canal encontrado.');
@@ -68,179 +54,48 @@ class ImportDiscordMessagesCommand extends Command
             return self::FAILURE;
         }
 
-        $limit = $this->option('limit') !== null ? (int) $this->option('limit') : null;
-        $chunksPerChannel = $this->option('chunks') !== null ? (int) $this->option('chunks') : null;
+        $chunksPerChannel = $this->option('chunks') !== null
+            ? (int) $this->option('chunks')
+            : null;
 
-        info(sprintf('Importando mensagens de %d canais para tenant "%s"...', count($channelDirs), $tenant->name));
-        if ($limit !== null) {
-            info(sprintf('Limite total: %s mensagens.', number_format($limit)));
-        }
+        $sync = (bool) $this->option('sync');
+        $dispatched = 0;
 
-        if ($chunksPerChannel !== null) {
-            info(sprintf('Limite por canal: %d chunks.', $chunksPerChannel));
-        }
+        foreach ($channelDirs as $channelDir) {
+            $channelName = basename($channelDir);
+            $chunks = glob($channelDir.'/chunk_*.json') ?: [];
+            sort($chunks);
 
-        $stats = ['messages' => 0, 'reactions' => 0, 'voice' => 0, 'moderation' => 0, 'errors' => 0];
-        /** @var list<array{channel:string,message_id:?string,class:string,message:string}> */
-        $errorSamples = [];
-        /** @var array<string, string> */
-        $identityCache = [];
+            if ($chunksPerChannel !== null) {
+                $chunks = array_slice($chunks, 0, $chunksPerChannel);
+            }
 
-        progress(
-            label: 'Importando canais',
-            steps: $channelDirs,
-            callback: function (string $channelDir, $progress) use (
-                $messageAction, $reactionsAction, $voiceAction, $moderationAction,
-                $tenantId, $channelMap, $limit, $chunksPerChannel, &$stats, &$errorSamples, &$identityCache,
-            ): void {
-                if ($limit !== null && $stats['messages'] >= $limit) {
-                    return;
-                }
+            foreach ($chunks as $chunkFile) {
+                $job = new ProcessDiscordChunkJob(
+                    chunkFile: $chunkFile,
+                    tenantId: $tenantId,
+                    channelMap: $channelMap,
+                    channelName: $channelName,
+                );
 
-                $channelName = basename($channelDir);
-                $progress->label('Canal: '.$channelName);
-
-                $chunks = glob($channelDir.'/chunk_*.json');
-                sort($chunks);
-
-                if ($chunksPerChannel !== null) {
-                    $chunks = array_slice($chunks, 0, $chunksPerChannel);
-                }
-
-                foreach ($chunks as $chunkFile) {
-                    if ($limit !== null && $stats['messages'] >= $limit) {
-                        return;
-                    }
-
-                    $messages = json_decode(file_get_contents($chunkFile), true);
-                    if (!is_array($messages)) {
-                        continue;
-                    }
-
-                    $dtos = array_map(
-                        DiscordMessageDTO::fromDump(...),
-                        array_values(array_filter($messages, is_array(...))),
-                    );
-                    $identityCache = $messageAction->prewarm($dtos, $tenantId, $identityCache);
-
-                    DB::transaction(function () use (
-                        $messages, $messageAction, $reactionsAction, $voiceAction, $moderationAction,
-                        $tenantId, $channelMap, $channelName, $limit, &$stats, &$errorSamples, $identityCache,
-                    ): void {
-                        foreach ($messages as $raw) {
-                            if ($limit !== null && $stats['messages'] >= $limit) {
-                                return;
-                            }
-
-                            try {
-                                $this->processMessage(
-                                    $raw, $messageAction, $reactionsAction, $voiceAction, $moderationAction,
-                                    $tenantId, $channelMap, $stats, $identityCache,
-                                );
-                            } catch (Throwable $e) {
-                                $stats['errors']++;
-                                $context = [
-                                    'channel' => $channelName,
-                                    'message_id' => $raw['id'] ?? null,
-                                    'class' => $e::class,
-                                    'message' => $e->getMessage(),
-                                ];
-                                Log::error('discord-import failed', $context + ['trace' => $e->getTraceAsString()]);
-                                if (count($errorSamples) < 10) {
-                                    $errorSamples[] = $context;
-                                }
-                            }
-                        }
-                    });
-
-                    $progress->hint(sprintf(
-                        'Msgs: %s | React: %s | Voice: %s | Mod: %s | Authors: %s',
-                        number_format($stats['messages']),
-                        number_format($stats['reactions']),
-                        number_format($stats['voice']),
-                        number_format($stats['moderation']),
-                        number_format(count($identityCache)),
-                    ));
-                }
-            },
-            hint: 'Isso pode levar bastante tempo...',
-        );
-
-        $this->newLine();
-
-        table(
-            headers: ['Metrica', 'Quantidade'],
-            rows: [
-                ['Mensagens', number_format($stats['messages'])],
-                ['Reactions', number_format($stats['reactions'])],
-                ['Voice events', number_format($stats['voice'])],
-                ['Moderation events', number_format($stats['moderation'])],
-                ['Erros', number_format($stats['errors'])],
-            ],
-        );
-
-        if ($errorSamples !== []) {
-            $this->newLine();
-            error(sprintf('Primeiros %d erros (detalhes em storage/logs):', count($errorSamples)));
-            table(
-                headers: ['Canal', 'Message ID', 'Exception', 'Mensagem'],
-                rows: array_map(
-                    static fn (array $e): array => [
-                        $e['channel'],
-                        $e['message_id'] ?? '-',
-                        class_basename($e['class']),
-                        mb_substr($e['message'], 0, 120),
-                    ],
-                    $errorSamples,
-                ),
-            );
-        }
-
-        info('Importacao finalizada.');
-
-        return self::SUCCESS;
-    }
-
-    /**
-     * @param  array<string, mixed>  $raw
-     * @param  array<string, string>  $channelMap
-     * @param  array<string, int>  $stats
-     * @param  array<string, string>  $identityCache
-     */
-    private function processMessage(
-        array $raw,
-        ImportDiscordMessageAction $messageAction,
-        ImportDiscordReactionsAction $reactionsAction,
-        ImportDiscordVoiceLogAction $voiceAction,
-        ImportDiscordModerationEventAction $moderationAction,
-        int $tenantId,
-        array $channelMap,
-        array &$stats,
-        array $identityCache = [],
-    ): void {
-        $dto = DiscordMessageDTO::fromDump($raw);
-        $message = $messageAction->handle($dto, $tenantId, $identityCache[$dto->authorDiscordId] ?? null);
-        $stats['messages']++;
-
-        $reactions = DiscordMessageReactionDTO::fromDumpMessage($raw);
-        if ($reactions !== []) {
-            $reactionsAction->handle($message, $reactions, $tenantId);
-            $stats['reactions'] += count($reactions);
-        }
-
-        $voiceDto = DiscordVoiceLogDTO::fromDump($raw);
-        if ($voiceDto instanceof DiscordVoiceLogDTO) {
-            $voice = $voiceAction->handle($voiceDto, $tenantId, $channelMap);
-            if ($voice instanceof Voice) {
-                $stats['voice']++;
+                $sync ? dispatch_sync($job) : dispatch($job);
+                $dispatched++;
             }
         }
 
-        $moderationDto = DiscordModerationEventDTO::fromDump($raw);
-        if ($moderationDto instanceof DiscordModerationEventDTO) {
-            $moderationAction->handle($moderationDto, $tenantId, $message->id);
-            $stats['moderation']++;
+        info(sprintf(
+            '%s %d chunk jobs em %d canais (tenant: %s, queue: discord-import).',
+            $sync ? 'Processados' : 'Enfileirados',
+            $dispatched,
+            count($channelDirs),
+            $tenant->name,
+        ));
+
+        if (!$sync) {
+            info('Acompanhe o progresso no Horizon: /horizon');
         }
+
+        return self::SUCCESS;
     }
 
     /**

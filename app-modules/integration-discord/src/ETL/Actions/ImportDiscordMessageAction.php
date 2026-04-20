@@ -21,6 +21,7 @@ use He4rt\Identity\ExternalIdentity\Models\ExternalIdentity;
 use He4rt\Identity\User\Models\User;
 use He4rt\IntegrationDiscord\ETL\DTOs\DiscordMessageDTO;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
@@ -28,21 +29,19 @@ use RuntimeException;
 
 final class ImportDiscordMessageAction
 {
-    public function handle(DiscordMessageDTO $dto, int $tenantId, ?string $cachedIdentityId = null): Message
-    {
-        $identityId = $cachedIdentityId ?? $this->resolveAuthorIdentity($dto, $tenantId)->id;
-        $adapter = IdentityProvider::Discord->getMessageAdapter();
+    /** @var array<string, ExternalIdentity> */
+    private array $identityMemo = [];
 
-        $message = Message::query()->updateOrCreate(
-            ['tenant_id' => $tenantId, 'provider_message_id' => $dto->discordMessageId],
-            $dto->toDatabase([
-                'tenant_id' => $tenantId,
-                'external_identity_id' => $identityId,
-                'obtained_experience' => 0,
-                ...$this->extractProviderSignals($dto, $adapter),
-                'reply_to_message_id' => $this->resolveReplyTargetId($dto, $tenantId, $adapter),
-            ]),
-        );
+    public function handle(DiscordMessageDTO $dto, int $tenantId): Message
+    {
+        $identity = $this->resolveAuthorIdentity($dto, $tenantId);
+        $adapter = IdentityProvider::Discord->getMessageAdapter();
+        $replyTargetId = $this->resolveReplyTargetId($dto, $tenantId, $adapter);
+        /** @var Message $message */
+        $message = $identity->messages()->updateOrCreate([
+            'tenant_id' => $tenantId,
+            'provider_message_id' => $dto->discordMessageId,
+        ], $dto->toDatabase($dto, $adapter, $replyTargetId));
 
         if ($adapter instanceof MessageActivityAdapter) {
             $this->syncMentions($message, $dto, $tenantId, $adapter);
@@ -53,74 +52,6 @@ final class ImportDiscordMessageAction
         }
 
         return $message;
-    }
-
-    /**
-     * Pre-resolve Discord author identities in bulk. Returns a cache map
-     * `discord_id => external_identity_id` ready to be passed to handle().
-     *
-     * @param  iterable<DiscordMessageDTO>  $dtos
-     * @param  array<string, string>  $existingCache
-     * @return array<string, string>
-     */
-    public function prewarm(iterable $dtos, int $tenantId, array $existingCache = []): array
-    {
-        $newAuthors = [];
-        foreach ($dtos as $dto) {
-            if (isset($existingCache[$dto->authorDiscordId]) || isset($newAuthors[$dto->authorDiscordId])) {
-                continue;
-            }
-
-            $newAuthors[$dto->authorDiscordId] = $dto;
-        }
-
-        if ($newAuthors === []) {
-            return $existingCache;
-        }
-
-        $existing = ExternalIdentity::query()
-            ->where('provider', IdentityProvider::Discord)
-            ->where('tenant_id', $tenantId)
-            ->whereIn('external_account_id', array_keys($newAuthors))
-            ->pluck('id', 'external_account_id')
-            ->all();
-
-        $cache = $existingCache + $existing;
-
-        foreach ($newAuthors as $discordId => $dto) {
-            if (isset($cache[$discordId])) {
-                continue;
-            }
-
-            $cache[$discordId] = $this->createIdentity($dto, $tenantId)->id;
-        }
-
-        return $cache;
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    private function extractProviderSignals(DiscordMessageDTO $dto, ?MessageActivityAdapter $adapter): array
-    {
-        if (!$adapter instanceof MessageActivityAdapter) {
-            return [];
-        }
-
-        $raw = $dto->metadata;
-        $reply = $adapter->extractReply($raw);
-        $editedAt = $adapter->editedAt($raw);
-
-        return [
-            'kind' => $adapter->messageKind($raw),
-            'raw_message_type' => $adapter->rawMessageType($raw),
-            'source_kind' => $adapter->sourceKind($raw),
-            'is_pinned' => $adapter->isPinned($raw),
-            'mentions_everyone' => $adapter->mentionsEveryone($raw),
-            'mention_role_count' => $adapter->mentionRoleCount($raw),
-            'edited_at' => $editedAt !== null ? Date::parse($editedAt) : null,
-            'reply_to_provider_message_id' => $reply?->replyToProviderMessageId,
-        ];
     }
 
     private function resolveReplyTargetId(
@@ -313,17 +244,40 @@ final class ImportDiscordMessageAction
 
     private function resolveAuthorIdentity(DiscordMessageDTO $dto, int $tenantId): ExternalIdentity
     {
+        $cacheKey = $this->getIdentityCacheKey($dto, $tenantId);
+
+        if (isset($this->identityMemo[$cacheKey])) {
+            return $this->identityMemo[$cacheKey];
+        }
+
+        $cachedId = Cache::memo()->get($cacheKey);
+        if (is_string($cachedId)) {
+            $identity = ExternalIdentity::query()->find($cachedId);
+            if ($identity instanceof ExternalIdentity) {
+                return $this->identityMemo[$cacheKey] = $identity;
+            }
+
+            Cache::forget($cacheKey);
+        }
+
         $identity = ExternalIdentity::query()
             ->where('provider', IdentityProvider::Discord)
             ->where('external_account_id', $dto->authorDiscordId)
             ->where('tenant_id', $tenantId)
             ->first();
 
-        if ($identity) {
-            return $identity;
+        if ($identity instanceof ExternalIdentity) {
+            Cache::memo()->put($cacheKey, $identity->id, 60 * 60 * 24);
+
+            return $this->identityMemo[$cacheKey] = $identity;
         }
 
-        return $this->createIdentity($dto, $tenantId);
+        $identity = $this->createIdentity($dto, $tenantId);
+        $this->identityMemo[$cacheKey] = $identity;
+
+        DB::afterCommit(fn () => Cache::put($cacheKey, $identity->id, 60 * 60 * 24));
+
+        return $identity;
     }
 
     private function createIdentity(DiscordMessageDTO $dto, int $tenantId): ExternalIdentity
@@ -336,7 +290,7 @@ final class ImportDiscordMessageAction
             'external_account_id' => $dto->authorDiscordId,
             'tenant_id' => $tenantId,
             'model_type' => (new User)->getMorphClass(),
-            'model_id' => $user->id,
+            'model_id' => $user->getKey(),
             'type' => IdentityProvider::Discord->getType(),
             'credentials_type' => CredentialsType::OAuth2,
             'credentials' => ClientAccessManager::make(),
@@ -352,30 +306,22 @@ final class ImportDiscordMessageAction
         }
 
         $candidates = [
-            $dto->authorName,
-            $dto->authorUsername,
             $dto->authorUsername.'-'.$dto->authorDiscordId,
-            $dto->authorDiscordId,
         ];
 
         foreach ($candidates as $name) {
             try {
-                // Wrap each attempt in its own (possibly nested) transaction so that a
-                // UNIQUE violation on `name` rolls back a SAVEPOINT instead of poisoning
-                // the caller's transaction — lets us try the next candidate safely.
                 return DB::transaction(fn (): User => User::query()->create([
                     'id' => Uuid::uuid4()->toString(),
-                    'username' => $dto->authorUsername,
+                    'username' => $name,
                     'name' => $name,
                     'is_donator' => false,
                 ]));
             } catch (UniqueConstraintViolationException) {
-                $raced = User::query()->where('username', $dto->authorUsername)->first();
+                $raced = User::query()->where('username', $name)->first();
                 if ($raced instanceof User) {
                     return $raced;
                 }
-
-                // name collided — try next candidate
             }
         }
 
@@ -384,5 +330,10 @@ final class ImportDiscordMessageAction
             $dto->authorDiscordId,
             $dto->authorUsername,
         ));
+    }
+
+    private function getIdentityCacheKey(DiscordMessageDTO $dto, int $tenantId): string
+    {
+        return 'discord_identity_'.$dto->authorDiscordId.'_'.$tenantId;
     }
 }

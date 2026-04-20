@@ -32,6 +32,7 @@
         "internachi/modular": "^3.0.2",
         "laracord/framework": "dev-next",
         "laravel/framework": "^13.4",
+        "laravel/horizon": "^5.45",
         "laravel/nightwatch": "^1.26.1",
         "laravel/sanctum": "^4.3.1",
         "laravel/telescope": "^5.20.0",

@@ -19,12 +19,8 @@ final class DiscordMessageAdapter implements MessageActivityAdapter
 {
     public function messageKind(array $raw): MessageKind
     {
-        $type = $this->rawMessageType($raw);
-        if ($type === null) {
-            return MessageKind::Unknown;
-        }
 
-        $enum = DiscordMessageType::tryFrom($type);
+        $enum = DiscordMessageType::tryFrom($raw['type']);
 
         return $enum?->toCanonical() ?? MessageKind::Unknown;
     }

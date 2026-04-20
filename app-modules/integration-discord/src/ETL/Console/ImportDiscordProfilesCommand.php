@@ -5,103 +5,76 @@ declare(strict_types=1);
 namespace He4rt\IntegrationDiscord\ETL\Console;
 
 use He4rt\Identity\Tenant\Models\Tenant;
-use He4rt\IntegrationDiscord\ETL\Actions\ImportDiscordProfileAction;
-use He4rt\IntegrationDiscord\ETL\DTOs\DiscordProfileDTO;
+use He4rt\IntegrationDiscord\ETL\Jobs\ProcessDiscordProfileChunkJob;
 use Illuminate\Console\Command;
-use Throwable;
 
 use function Laravel\Prompts\error;
 use function Laravel\Prompts\info;
-use function Laravel\Prompts\progress;
-use function Laravel\Prompts\table;
 
 class ImportDiscordProfilesCommand extends Command
 {
     protected $signature = 'discord:import-profiles
-                            {file : Caminho do arquivo JSON}';
+                            {path : Caminho da pasta com profiles_chunk_*.json}
+                            {--chunks= : Maximo de chunks a enfileirar}
+                            {--sync : Processa inline sem enfileirar (debug)}';
 
-    protected $description = 'Importa perfis Discord de um dump JSON para Users e ExternalIdentities';
+    protected $description = 'Enfileira jobs (1 por chunk) para importar perfis Discord em paralelo';
 
-    public function handle(ImportDiscordProfileAction $action): int
+    public function handle(): int
     {
         $tenant = Tenant::query()->where('slug', 'he4rt')->first();
 
         if (!$tenant) {
-            error('Tenant "he4rt" nao encontrado.');
+            $tenant = Tenant::factory()->create(['slug' => 'he4rt']);
+        }
+
+        $basePath = $this->argument('path');
+
+        if (!is_dir($basePath)) {
+            error('Diretorio nao encontrado: '.$basePath);
 
             return self::FAILURE;
         }
 
-        $filePath = $this->argument('file');
+        $chunks = glob($basePath.'/profiles_chunk_*.json') ?: [];
 
-        if (!file_exists($filePath)) {
-            error('Arquivo nao encontrado: '.$filePath);
+        usort($chunks, static fn (string $a, string $b): int => strnatcmp(basename($a), basename($b)));
 
-            return self::FAILURE;
-        }
-
-        $profiles = json_decode(file_get_contents($filePath), true);
-
-        if (!is_array($profiles) || $profiles === []) {
-            error('Arquivo JSON invalido ou vazio.');
+        if ($chunks === []) {
+            error('Nenhum profiles_chunk_*.json encontrado em '.$basePath);
 
             return self::FAILURE;
         }
 
-        info(sprintf('Importando %d perfis para o tenant "%s"...', count($profiles), $tenant->name));
+        $limit = $this->option('chunks') !== null ? (int) $this->option('chunks') : null;
+        if ($limit !== null) {
+            $chunks = array_slice($chunks, 0, $limit);
+        }
 
-        $created = 0;
-        $updated = 0;
-        $errors = [];
+        $sync = (bool) $this->option('sync');
+        $tenantId = $tenant->getKey();
+        $dispatched = 0;
 
-        progress(
-            label: 'Importando perfis Discord',
-            steps: $profiles,
-            callback: function (array $profile, $progress) use ($action, $tenant, &$created, &$updated, &$errors): void {
-                $dto = DiscordProfileDTO::fromDump($profile);
-
-                try {
-                    $identity = $action->handle($dto, $tenant->getKey());
-                    $identity->wasRecentlyCreated ? $created++ : $updated++;
-
-                    $progress
-                        ->label('Processando: '.$dto->username)
-                        ->hint('Discord ID: '.$dto->discordId);
-                } catch (Throwable $throwable) {
-                    $errors[] = [
-                        'discord_id' => $dto->discordId,
-                        'username' => $dto->username,
-                        'error' => $throwable->getMessage(),
-                    ];
-
-                    $progress->hint('Erro: '.$dto->discordId);
-                }
-            },
-            hint: 'Isso pode levar alguns minutos...',
-        );
-
-        $this->newLine();
-
-        table(
-            headers: ['Metrica', 'Quantidade'],
-            rows: [
-                ['Total processados', (string) count($profiles)],
-                ['Criados', (string) $created],
-                ['Atualizados', (string) $updated],
-                ['Erros', (string) count($errors)],
-            ],
-        );
-
-        if ($errors !== []) {
-            $this->newLine();
-            error('Perfis com erro:');
-            table(
-                headers: ['Discord ID', 'Username', 'Erro'],
-                rows: array_map(fn (array $e) => [$e['discord_id'], $e['username'], $e['error']], $errors),
+        foreach ($chunks as $chunkFile) {
+            $job = new ProcessDiscordProfileChunkJob(
+                chunkFile: $chunkFile,
+                tenantId: $tenantId,
             );
+
+            $sync ? dispatch_sync($job) : dispatch($job);
+            $dispatched++;
         }
 
-        info('Importacao finalizada.');
+        info(sprintf(
+            '%s %d profile chunk jobs (tenant: %s, queue: discord-profiles).',
+            $sync ? 'Processados' : 'Enfileirados',
+            $dispatched,
+            $tenant->name,
+        ));
+
+        if (!$sync) {
+            info('Acompanhe o progresso no Horizon: /horizon');
+        }
 
         return self::SUCCESS;
     }
